@@ -309,7 +309,7 @@ class MeshAgent(parent: MainActivity, host: String, certHash: String, devGroupId
         sendServerImageRequest()
 
         if (g_autoConsent) {
-            parent.startProjection()
+            requestScreenProjection()
         }
 
         // Send battery state
@@ -885,7 +885,7 @@ class MeshAgent(parent: MainActivity, host: String, certHash: String, devGroupId
             "kvmstart" -> {
                 // Start remote desktop
                 if (g_ScreenCaptureService == null) {
-                    parent.startProjection()
+                    requestScreenProjection()
                     r = "ok"
                 } else {
                     r = "Already started"

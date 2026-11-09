@@ -223,7 +223,7 @@ class MeshTunnel(parent: MeshAgent, url: String, serverData: JSONObject) : WebSo
                         }
                         if (g_ScreenCaptureService == null) {
                             // No active session — request new MediaProjection (shows permission dialog)
-                            parent.parent.startProjection()
+                            requestScreenProjection()
                         } else {
                             // Session exists — resume capture without permission dialog
                             g_ScreenCaptureService!!.resumeCapture()
@@ -239,6 +239,10 @@ class MeshTunnel(parent: MeshAgent, url: String, serverData: JSONObject) : WebSo
                             // Screen may be static (no new frames) — push the last frame to the new viewer
                             g_ScreenCaptureService?.sendFullFrame()
                         }
+                        // Self-healing: make sure frames really flow, otherwise retry by itself
+                        // (nobody can walk to a remote device to press disconnect/connect).
+                        watchdogAttempts = 0
+                        scheduleCaptureWatchdog(6000)
                     }
                 } else {
                     // This is a file transfer
@@ -409,6 +413,33 @@ class MeshTunnel(parent: MeshAgent, url: String, serverData: JSONObject) : WebSo
                 println("Unknown desktop binary command: $cmd, Size: ${msg.size}, Hex: ${msg.toByteArray().toHex()}")
             }
         }
+    }
+
+    // Remote desktop watchdog -------------------------------------------------------------
+    private val watchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var watchdogAttempts = 0
+
+    private fun scheduleCaptureWatchdog(delayMs: Long) {
+        watchdogHandler.postDelayed({ captureWatchdog() }, delayMs)
+    }
+
+    // Runs while this desktop tunnel is open. If no screen capture exists, or it exists but never
+    // produced a frame, restart the capture instead of leaving the viewer with a black screen.
+    private fun captureWatchdog() {
+        if ((state != 2) || (usage != 2) || (_webSocket == null)) return // tunnel closed
+        val svc = g_ScreenCaptureService
+        if ((svc != null) && svc.hasFrame()) { svc.sendFullFrame(); return } // healthy
+        watchdogAttempts++
+        if (watchdogAttempts > 10) { println("Desktop watchdog: giving up"); return }
+        if (svc == null) {
+            println("Desktop watchdog: no screen capture, requesting it (attempt $watchdogAttempts)")
+            requestScreenProjection()
+        } else {
+            // Capture service alive but no frame ever produced: tear it down, the next tick restarts it.
+            println("Desktop watchdog: capture produced no frame, restarting (attempt $watchdogAttempts)")
+            parent.parent.stopProjection()
+        }
+        scheduleCaptureWatchdog(8000)
     }
 
     fun updateDesktopDisplaySize() {

@@ -160,7 +160,10 @@ class ScreenCaptureService : Service() {
     }
 
     // Last frame sent to the viewers, only touched on mHandler thread
-    private var lastFrame: Bitmap? = null
+    @Volatile private var lastFrame: Bitmap? = null
+
+    // True once at least one frame has been captured by this service instance
+    fun hasFrame(): Boolean = lastFrame != null
 
     // Re-send the whole last frame to all desktop tunnels (used when a viewer connects or asks for refresh)
     fun sendFullFrame() {
@@ -381,6 +384,18 @@ class ScreenCaptureService : Service() {
 
     override fun onBind(intent: Intent): IBinder? {
         return null
+    }
+
+    // If the system destroys the service, never leave a dangling global pointing to it:
+    // callers would think capture is running while nothing is captured.
+    override fun onDestroy() {
+        try { mMediaProjection?.stop() } catch (_: Exception) {}
+        if (g_ScreenCaptureService === this) g_ScreenCaptureService = null
+        mHandler?.post {
+            lastFrame?.recycle(); lastFrame = null
+            Looper.myLooper()?.quit()
+        }
+        super.onDestroy()
     }
 
     override fun onCreate() {

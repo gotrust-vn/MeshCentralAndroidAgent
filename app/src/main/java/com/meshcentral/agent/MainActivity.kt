@@ -90,6 +90,37 @@ var g_retryTimer: CountDownTimer? = null
 // Remote desktop values
 var g_ScreenCaptureService : ScreenCaptureService? = null
 var g_pendingProjectionRequest : Boolean = false
+var g_pendingProjectionSince : Long = 0 // uptime (ms) when the pending request was made
+var g_mainActivityResumed : Boolean = false // true only while MainActivity is in the foreground
+var g_lastBringToFront : Long = 0 // uptime (ms) of the last attempt to bring the app to the foreground
+
+// True when at least one remote desktop viewer is connected and waiting for the screen.
+fun hasWaitingDesktopTunnel() : Boolean {
+    return meshAgent?.tunnels?.any { (it.state == 2) && (it.usage == 2) && (it._webSocket != null) } == true
+}
+
+// Bring the app to the foreground using the accessibility service (it is allowed to start
+// activities from the background). onResume() then re-requests the screen projection.
+fun bringAppToFront() : Boolean {
+    val ctx: Context = g_AccessibilityService ?: return false
+    return try {
+        val i = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: return false
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        ctx.startActivity(i)
+        true
+    } catch (e: Exception) {
+        println("bringAppToFront failed: $e")
+        false
+    }
+}
+
+// Entry point for anybody (agent, tunnel, watchdog) that needs the screen capture to start.
+// Safe to call when the activity is destroyed or in the background.
+fun requestScreenProjection() {
+    val act = g_mainActivity
+    if (act != null && !act.isFinishing && !act.isDestroyed) act.startProjection()
+    else bringAppToFront()
+}
 var g_desktop_imageType : Int = 1
 var g_desktop_compressionLevel : Int = 40
 var g_desktop_scalingLevel : Int = 1024
@@ -356,6 +387,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        g_mainActivity = this
+        g_mainActivityResumed = true
         // Poll MDM config on every resume in case broadcast was missed while in background
         val mdmLink = getMdmServerLink()
         if (mdmLink != null && mdmLink != serverLink && hardCodedServerLink == null) {
@@ -364,9 +397,15 @@ class MainActivity : AppCompatActivity() {
         // If autoConsent is on, agent is connected, but screen capture never started and
         // no dialog is currently pending — retry startProjection() now that we are in the
         // foreground and the accessibility service should be ready to auto-click.
-        if (g_autoConsent && meshAgent?.state == 3 && g_ScreenCaptureService == null && !g_pendingProjectionRequest) {
+        // (startProjection() itself ignores a request that is still genuinely pending.)
+        if ((g_autoConsent || hasWaitingDesktopTunnel()) && meshAgent?.state == 3 && g_ScreenCaptureService == null) {
             startProjection()
         }
+    }
+
+    override fun onPause() {
+        g_mainActivityResumed = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -375,7 +414,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        g_mainActivity = null
+        // Only clear the global if it still points to us (a newer instance may already be active)
+        if (g_mainActivity === this) { g_mainActivity = null; g_mainActivityResumed = false }
         if (alert != null) {
             alert?.dismiss()
             alert = null
@@ -795,11 +835,49 @@ class MainActivity : AppCompatActivity() {
 
     // Start screen sharing
     fun startProjection() {
+        // Always run on the UI thread: callers include websocket threads, and the pending-flag
+        // logic below must be serialized.
+        runOnUiThread { startProjectionOnUi() }
+    }
+
+    private fun startProjectionOnUi() {
         if ((g_ScreenCaptureService != null) || (meshAgent == null) || (meshAgent!!.state != 3)) return
-        if (g_pendingProjectionRequest) return
+
+        // A stale instance (e.g. recreated activity) must not show the dialog: forward to the live one.
+        val cur = g_mainActivity
+        if (cur !== this) {
+            if (cur != null && !cur.isFinishing && !cur.isDestroyed) cur.startProjection() else bringAppToFront()
+            return
+        }
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (g_pendingProjectionRequest) {
+            // The consent dialog may never have appeared / been answered (e.g. right after an APK
+            // update the accessibility service is not bound yet, or the activity was started from
+            // background). Without a timeout the flag stays true forever and capture never starts.
+            if (now - g_pendingProjectionSince < 12000) return
+            println("startProjection: pending request is stale, retrying")
+            g_pendingProjectionRequest = false
+        }
+
+        // Activity is in the background: starting the consent dialog from here can be silently
+        // blocked by Android. Bring the app to the front first; onResume() will call us again.
+        // If that did not work within a few seconds, fall through and try directly.
+        if (!g_mainActivityResumed && (now - g_lastBringToFront > 6000)) {
+            g_lastBringToFront = now
+            if (bringAppToFront()) return
+        }
+
         g_pendingProjectionRequest = true
-        val mProjectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        startActivityForResult(mProjectionManager.createScreenCaptureIntent(), MainActivity.Companion.REQUEST_CODE)
+        g_pendingProjectionSince = now
+        g_AccessibilityService?.startAutoAcceptPolling() // also resets the dialog state machine
+        try {
+            val mProjectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            startActivityForResult(mProjectionManager.createScreenCaptureIntent(), MainActivity.Companion.REQUEST_CODE)
+        } catch (e: Exception) {
+            println("startProjection: unable to start consent dialog: $e")
+            g_pendingProjectionRequest = false
+        }
     }
 
     // Stop screen sharing

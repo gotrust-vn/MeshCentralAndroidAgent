@@ -56,6 +56,27 @@ class MeshAccessibilityService : AccessibilityService() {
             g_pendingProjectionRequest = false
             g_mainActivity?.runOnUiThread { g_mainActivity?.startProjection() }
         }
+        // The consent dialog may already be on screen before we were bound (no window event will
+        // fire for it), so keep trying to accept it while a request is pending.
+        if (g_autoConsent && g_pendingProjectionRequest) startAutoAcceptPolling()
+    }
+
+    // While a screen-capture consent request is pending, poll the dialog once per second instead
+    // of relying only on window events (events can be missed, e.g. the dropdown not yet ready).
+    private val acceptHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val acceptPoll = object : Runnable {
+        override fun run() {
+            if (g_autoConsent && g_pendingProjectionRequest && g_ScreenCaptureService == null) {
+                try { tryAutoAcceptMediaProjection() } catch (e: Exception) { println("acceptPoll: $e") }
+                acceptHandler.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    fun startAutoAcceptPolling() {
+        awaitingFullScreenSelection = false // a new dialog always starts from the first step
+        acceptHandler.removeCallbacks(acceptPoll)
+        acceptHandler.postDelayed(acceptPoll, 1000)
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
