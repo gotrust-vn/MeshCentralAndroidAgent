@@ -44,8 +44,11 @@ class MeshAccessibilityService : AccessibilityService() {
 
     // Text injection tracking — we maintain our own copy because node.text is often null or
     // stale after ACTION_SET_TEXT, especially in custom search bars and WebView-based fields.
-    private var typingNodeId: Int = -1
+    // A new AccessibilityNodeInfo object is returned on every lookup, so nodes must be compared
+    // with equals() (window id + view id), never by object identity.
+    private var typingNode: AccessibilityNodeInfo? = null
     private var typingText: String = ""
+    private var lastSetTextAt: Long = 0
 
     override fun onServiceConnected() {
         g_AccessibilityService = this
@@ -94,22 +97,14 @@ class MeshAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 // Reset text tracker when focus moves to a different node
                 val src = event.source ?: return
-                val newId = System.identityHashCode(src)
-                if (newId != typingNodeId) {
-                    typingText = src.text?.toString() ?: ""
-                    typingNodeId = newId
-                    println("typingFocus: new node cls=${src.className} text='$typingText'")
-                }
+                syncTypingNode(src)
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 // Keep our buffer in sync when text changes from other sources (on-screen keyboard,
-                // autocomplete, paste from system UI, etc.)
+                // autocomplete, paste from system UI, etc.). Password fields only report masked
+                // text, which must never be copied into the buffer.
                 val src = event.source ?: return
-                val newId = System.identityHashCode(src)
-                val newText = src.text?.toString() ?: ""
-                if (newId == typingNodeId && newText != typingText) {
-                    typingText = newText
-                }
+                if (!src.isPassword && src == typingNode) typingText = readText(src)
             }
             else -> {}
         }
@@ -284,19 +279,17 @@ class MeshAccessibilityService : AccessibilityService() {
                     println("injectKey: backspace but no focused node")
                     return
                 }
-                // Always read current text from node (don't rely on potentially stale buffer)
-                val currentText = node.text?.toString() ?: typingText
-                println("injectKey: backspace currentText='$currentText'")
-                if (currentText.isNotEmpty()) {
-                    val newText = currentText.dropLast(1)
-                    typingText = newText
-                    typingNodeId = System.identityHashCode(node)
-                    setNodeText(node, newText)
+                syncTypingNode(node)
+                if (typingText.isNotEmpty()) {
+                    typingText = typingText.dropLast(1)
+                    setNodeText(node, typingText)
                 }
             }
             0x0D, 0x0A, 0xFF0D -> { // Enter / XK_Return
                 val node = inputFocusNode()
                 if (node != null) {
+                    // A newline would become part of the password
+                    if (node.isPassword) return
                     syncTypingNode(node)
                     typingText += "\n"
                     setNodeText(node, typingText)
@@ -362,13 +355,28 @@ class MeshAccessibilityService : AccessibilityService() {
         return null
     }
 
-    // Sync our typingText buffer when we switch to a new node.
+    // Current content of a field, ignoring the placeholder that some fields report as text.
+    private fun readText(node: AccessibilityNodeInfo): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) return ""
+        return node.text?.toString() ?: ""
+    }
+
+    // Sync our typingText buffer with the node about to be edited.
     private fun syncTypingNode(node: AccessibilityNodeInfo) {
-        val id = System.identityHashCode(node)
-        if (id != typingNodeId) {
-            typingText = node.text?.toString() ?: ""
-            typingNodeId = id
-            println("typingSync: new node cls=${node.className} text='$typingText'")
+        node.refresh()
+        val sameNode = node == typingNode
+        typingNode = node
+        val current = readText(node)
+        if (!node.isPassword) {
+            typingText = current
+        } else if (!sameNode) {
+            // Content of a password field cannot be read back (only mask characters), start over
+            typingText = ""
+        } else if (current.length < typingText.length &&
+            android.os.SystemClock.elapsedRealtime() - lastSetTextAt > 500) {
+            // Field was cleared or shortened by the app or the user. The delay avoids acting on
+            // a length that has not caught up with our own last change yet.
+            typingText = typingText.take(current.length)
         }
     }
 
@@ -377,7 +385,10 @@ class MeshAccessibilityService : AccessibilityService() {
         val bundle = Bundle()
         bundle.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
-        println("setNodeText: '${text.takeLast(20)}' ok=$ok")
+        lastSetTextAt = android.os.SystemClock.elapsedRealtime()
+        // Never write password content to the log
+        val shown = if (node.isPassword) "<${text.length} chars>" else text.takeLast(20)
+        println("setNodeText: '$shown' ok=$ok")
     }
 
     // -------------------------------------------------------------------------

@@ -10,8 +10,8 @@ android {
         targetSdk 34
         applicationId "com.meshcentral.agent2"
         minSdk 23
-        versionCode project.hasProperty('versionCode') ? project.versionCode.toInteger() : 38
-        versionName project.hasProperty('versionName') ? project.versionName : "1.0.31"
+        versionCode project.hasProperty('versionCode') ? project.versionCode.toInteger() : 40
+        versionName project.hasProperty('versionName') ? project.versionName : "1.0.33"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
