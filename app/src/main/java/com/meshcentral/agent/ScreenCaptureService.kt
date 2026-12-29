@@ -59,16 +59,15 @@ class ScreenCaptureService : Service() {
     private inner class ImageAvailableListener : OnImageAvailableListener {
 
         override fun onImageAvailable(reader: ImageReader) {
-            if (meshAgent == null) return // Agent disconnected — keep service alive, skip frame
-
-            var bitmap: Bitmap? = null
-            var image: android.media.Image? = null
             if (mImageReader == null) return
+            var bitmap: Bitmap? = null
+            var stored = false
+            var image: android.media.Image? = null
 
             try {
                 image = mImageReader!!.acquireLatestImage()
-                // Skip this image if null or websocket push-back is high
-                if ((image != null) && (checkDesktopTunnelPushback() < 65535) && (meshAgent?.tunnels?.getOrNull(0) != null)) {
+                // Agent disconnected / nobody to send to — keep service alive, drop the frame
+                if ((image != null) && (meshAgent != null) && (meshAgent?.tunnels?.getOrNull(0) != null)) {
                     val planes: Array<Plane> = image.getPlanes()
                     val buffer = planes[0].buffer
                     val pixelStride = planes[0].pixelStride
@@ -86,80 +85,117 @@ class ScreenCaptureService : Service() {
                         bitmap = getResizedBitmap(bitmap, newWidth, newHeight)
                     }
 
-                    // Setup or update the CRC buffer and tile information.
-                    val wt = (bitmap!!.width / 64)
-                    val ht = (bitmap.height / 64)
-                    if ((tilesFullWide != wt) || (tilesFullHigh != ht)) {
-                        tilesWide = wt;
-                        tilesHigh = ht;
-                        tilesFullWide = tilesWide
-                        tilesFullHigh = tilesHigh
-                        tilesRemainingWidth = (bitmap.width % 64);
-                        tilesRemainingHeight = (bitmap.height % 64);
-                        if (tilesRemainingWidth != 0) { tilesWide++; }
-                        if (tilesRemainingHeight != 0) { tilesHigh++; }
-                        tilesCount = (tilesWide * tilesHigh);
-                        oldcrcs = IntArray(tilesCount); // 64 x 64 tiles
-                        newcrcs = IntArray(tilesCount); // 64 x 64 tiles
-                        //println("New tile count: $tilesCount")
-                    }
+                    // Always remember the newest frame (also when it cannot be sent right now) so it
+                    // can be sent later, and re-sent on refresh / new viewer.
+                    val old = lastFrame
+                    lastFrame = bitmap
+                    stored = true
+                    if (old != null && old !== bitmap) old.recycle()
 
-                    // Compute all tile CRC's
-                    computeAllCRCs(bitmap);
-
-                    // Compute how many tiles have changed
-                    var changedTiles : Int = 0;
-                    for (i in 0 until tilesCount) { if (oldcrcs!![i] != newcrcs!![i]) { changedTiles++; } }
-                    if (changedTiles > 0) {
-                        // If 85% of the all tiles have changed, send the entire screen
-                        if ((changedTiles * 100) >= (tilesCount * 85))
-                        {
-                            sendEntireImage(bitmap)
-                            for (i in 0 until tilesCount) { oldcrcs!![i] = newcrcs!![i]; }
-                        }
-                        else
-                        {
-                            // Send all changed tiles
-                            // This version has horizontal & vertical optimization, JPEG as wide as possible then as high as possible
-                            var sendx : Int = -1;
-                            var sendy : Int = 0;
-                            var sendw : Int = 0;
-                            for (i in 0 until tilesHigh)
-                            {
-                                for (j in 0 until tilesWide)
-                                {
-                                    val tileNumber : Int = (i * tilesWide) + j;
-                                    if (oldcrcs!![tileNumber] != newcrcs!![tileNumber])
-                                    {
-                                        oldcrcs!![tileNumber] = newcrcs!![tileNumber];
-                                        if (sendx == -1) { sendx = j; sendy = i; sendw = 1; } else { sendw += 1; }
-                                    }
-                                    else
-                                    {
-                                        if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
-                                    }
-                                }
-                                if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
-                            }
-                            if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
-                        }
+                    if (checkDesktopTunnelPushback() < 65535) {
+                        frameDropped = false
+                        sendChangedTiles(bitmap!!)
+                    } else {
+                        // Push-back is high: do NOT lose the update. If the screen then stays static no
+                        // new frame would ever arrive and the viewer would keep a stale picture forever.
+                        markFrameDropped()
                     }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
-            // Keep the last processed frame so it can be re-sent on refresh / new viewer
-            // (a static screen produces no new frames from the VirtualDisplay).
-            if (bitmap != null) {
-                val old = lastFrame
-                lastFrame = bitmap
-                if (old != null && old !== bitmap) old.recycle()
-            }
+            if (!stored && bitmap != null) { bitmap.recycle() }
             if (image != null) { image.close() }
         }
     }
 
-    // Last frame sent to the viewers, only touched on mHandler thread
+    // Compare the frame with what was sent before and send the changed tiles (or the whole image)
+    private fun sendChangedTiles(bitmap: Bitmap) {
+        // Setup or update the CRC buffer and tile information.
+        val wt = (bitmap.width / 64)
+        val ht = (bitmap.height / 64)
+        if ((tilesFullWide != wt) || (tilesFullHigh != ht)) {
+            tilesWide = wt;
+            tilesHigh = ht;
+            tilesFullWide = tilesWide
+            tilesFullHigh = tilesHigh
+            tilesRemainingWidth = (bitmap.width % 64);
+            tilesRemainingHeight = (bitmap.height % 64);
+            if (tilesRemainingWidth != 0) { tilesWide++; }
+            if (tilesRemainingHeight != 0) { tilesHigh++; }
+            tilesCount = (tilesWide * tilesHigh);
+            oldcrcs = IntArray(tilesCount); // 64 x 64 tiles
+            newcrcs = IntArray(tilesCount); // 64 x 64 tiles
+            //println("New tile count: $tilesCount")
+        }
+
+        // Compute all tile CRC's
+        computeAllCRCs(bitmap);
+
+        // Compute how many tiles have changed
+        var changedTiles : Int = 0;
+        for (i in 0 until tilesCount) { if (oldcrcs!![i] != newcrcs!![i]) { changedTiles++; } }
+        if (changedTiles > 0) {
+            // If 85% of the all tiles have changed, send the entire screen
+            if ((changedTiles * 100) >= (tilesCount * 85))
+            {
+                sendEntireImage(bitmap)
+                for (i in 0 until tilesCount) { oldcrcs!![i] = newcrcs!![i]; }
+            }
+            else
+            {
+                // Send all changed tiles
+                // This version has horizontal & vertical optimization, JPEG as wide as possible then as high as possible
+                var sendx : Int = -1;
+                var sendy : Int = 0;
+                var sendw : Int = 0;
+                for (i in 0 until tilesHigh)
+                {
+                    for (j in 0 until tilesWide)
+                    {
+                        val tileNumber : Int = (i * tilesWide) + j;
+                        if (oldcrcs!![tileNumber] != newcrcs!![tileNumber])
+                        {
+                            oldcrcs!![tileNumber] = newcrcs!![tileNumber];
+                            if (sendx == -1) { sendx = j; sendy = i; sendw = 1; } else { sendw += 1; }
+                        }
+                        else
+                        {
+                            if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
+                        }
+                    }
+                    if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
+                }
+                if (sendx != -1) { sendSubBitmapRow(bitmap, sendx, sendy, sendw); sendx = -1; }
+            }
+        }
+    }
+
+    // Frame dropped because of push-back: retry with the newest frame as soon as the queues drain
+    @Volatile private var frameDropped = false
+
+    private val resendRunnable = object : Runnable {
+        override fun run() {
+            if (!frameDropped) return
+            val f = lastFrame
+            if ((f == null) || f.isRecycled || !captureRunning) { frameDropped = false; return }
+            if (checkDesktopTunnelPushback() < 65535) {
+                frameDropped = false
+                try { sendChangedTiles(f) } catch (e: Exception) { e.printStackTrace() }
+            } else {
+                mHandler?.postDelayed(this, 100)
+            }
+        }
+    }
+
+    private fun markFrameDropped() {
+        if (!frameDropped) {
+            frameDropped = true
+            mHandler?.postDelayed(resendRunnable, 100)
+        }
+    }
+
+    // Last processed frame, only written on the mHandler thread
     @Volatile private var lastFrame: Bitmap? = null
 
     // True once at least one frame has been captured by this service instance
@@ -589,11 +625,25 @@ class ScreenCaptureService : Service() {
     fun checkDesktopTunnelPushback() : Long {
         if (meshAgent == null) return -1;
         var maxQueueSize : Long = 0
-        for (t in meshAgent!!.tunnels) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        // Iterate over a copy: closing a tunnel below modifies the list.
+        for (t in meshAgent!!.tunnels.toList()) {
             // If this is a connected desktop tunnel, count it
             if ((t.state == 2) && (t.usage == 2) && (t._webSocket != null)) {
-                var qs : Long? = t._webSocket?.queueSize()
-                if ((qs != null) && (qs > maxQueueSize)) { maxQueueSize = qs }
+                val qs : Long = t._webSocket?.queueSize() ?: 0
+                if (qs > 65535) {
+                    // A tunnel whose queue never drains is dead (half-open connection). It must not
+                    // block frames for every other viewer: close it after 15 seconds of congestion.
+                    if (t.congestedSince == 0L) t.congestedSince = now
+                    else if (now - t.congestedSince > 15000) {
+                        println("Desktop tunnel stuck (queue=$qs), closing it")
+                        t.stopSocket()
+                        continue
+                    }
+                } else {
+                    t.congestedSince = 0L
+                }
+                if (qs > maxQueueSize) { maxQueueSize = qs }
             }
         }
         return maxQueueSize
