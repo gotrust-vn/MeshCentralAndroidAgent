@@ -112,6 +112,9 @@ class MeshAgent(parent: MainActivity, host: String, certHash: String, devGroupId
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.MINUTES)
             .writeTimeout(60, TimeUnit.MINUTES)
+            // WebSocket ping/pong: the server/NAT/firewall closes idle connections after ~90s and
+            // OkHttp has no read timeout on web sockets, so a dead connection was never detected.
+            .pingInterval(20, TimeUnit.SECONDS)
             .hostnameVerifier(hostnameVerifier = HostnameVerifier { _, _ -> true })
             .sslSocketFactory(sslSocketFactory, trustAllCerts[0] as X509TrustManager)
             .build()
@@ -161,6 +164,15 @@ class MeshAgent(parent: MainActivity, host: String, certHash: String, devGroupId
         var header = ByteArray(2)
         header[1] = 1
         webSocket.send(header.plus(serverTlsCertHash!!).plus(nonce!!).toByteString()); // Command 1, hash + nonce
+
+        // Handshake watchdog: if the server never completes authentication we would sit in
+        // state 2 forever (the retry timer is stopped while state == 2). Drop and reconnect.
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if ((state == 2) && (_webSocket === webSocket)) {
+                println("Agent handshake timeout, reconnecting")
+                stopSocket()
+            }
+        }, 30000)
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {

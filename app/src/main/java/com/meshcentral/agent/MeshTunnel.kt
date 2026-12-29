@@ -57,6 +57,7 @@ class MeshTunnel(parent: MeshAgent, url: String, serverData: JSONObject) : WebSo
     private var fileUploadName : String? = null
     private var fileUploadReqId : Int = 0
     private var fileUploadSize : Int = 0
+    var congestedSince : Long = 0 // uptime (ms) since the send queue is above the push-back limit, 0 = not congested
     var userid : String? = null
     var guestname : String? = null
     var sessionUserName : String? = null // UserID + GuestName in Base64 if this is a shared session.
@@ -126,6 +127,9 @@ class MeshTunnel(parent: MeshAgent, url: String, serverData: JSONObject) : WebSo
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.MINUTES)
                 .writeTimeout(60, TimeUnit.MINUTES)
+                // WebSocket ping/pong: keeps idle NAT/firewall entries alive and makes OkHttp fail
+                // (-> onFailure -> tunnel removed) when the connection is dead.
+                .pingInterval(20, TimeUnit.SECONDS)
                 .hostnameVerifier ( hostnameVerifier = HostnameVerifier{ _, _ -> true })
                 .sslSocketFactory(sslSocketFactory, trustAllCerts[0] as X509TrustManager)
                 .build()
